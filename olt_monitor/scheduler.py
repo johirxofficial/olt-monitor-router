@@ -777,7 +777,7 @@ class Monitor:
                 for field in carried_onu:
                     if row.get(field) is None:
                         old_value = old.get(field)
-                        if field.endswith("_power_dbm") and not _plausible_power(old_value):
+                        if field.endswith("_power_dbm") and not _plausible_power(old_value, field):
                             # Never carry a vendor sentinel (INT32_MIN) forward:
                             # the collector deliberately left this reading NULL.
                             continue
@@ -1016,11 +1016,17 @@ class Monitor:
                             "ts": stamp,
                             "router_name": row["router_name"],
                             "name": row["name"],
+                            "service": row.get("service"),
                             "address": row["address"],
                             "uptime_seconds": row["uptime_seconds"],
                             "bytes_in": row["bytes_in"],
                             "bytes_out": row["bytes_out"],
                             "rx_power_dbm": row["rx_power_dbm"],
+                            "onu_olt_name": row.get("onu_olt_name"),
+                            "onu_ifindex": row.get("onu_ifindex"),
+                            "onu_name": row.get("onu_name"),
+                            "onu_pon": row.get("onu_pon"),
+                            "match_method": row.get("match_method"),
                         }
                         for row in snapshot.users
                     ],

@@ -640,7 +640,7 @@ class OltCollector:
                     health_data["source"] = "cdata-api"
 
         # ---- subscriber MAC table (FDB) -> lets us join users to ONUs
-        mac_note = self._refresh_mac_table(client, onus)
+        mac_note = self._refresh_mac_table(client, onus, ports)
 
         # ---- Telnet CLI telemetry (own cadence) -------------------------
         telnet_note = self._maybe_telnet(onus, ports)
@@ -699,6 +699,12 @@ class OltCollector:
         health_data["telnet_error"] = telnet_payload.get("error")
         health_data["telnet_commands"] = telnet_payload.get("commands")
 
+        # The C-Data API rows are built outside the SNMP row factory and do not
+        # carry a timestamp.  Stamp every ONU row here so the UI's "last poll"
+        # is truthful even when the vendor API is the only source of inventory.
+        for row in onus:
+            row["updated_at"] = stamp
+
         self.stats["polls"] += 1
         self.stats["mac_entries"] = len(mac_map)
         self.stats["last_duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -735,7 +741,10 @@ class OltCollector:
             interval = 300
 
         now = time.monotonic()
-        if self._api_payload is not None and (now - self._api_last) < max(30, interval):
+        cached_for = 60
+        if self._api_payload is not None and self._api_payload.ok:
+            cached_for = max(30, interval)
+        if self._api_payload is not None and (now - self._api_last) < cached_for:
             return self._api_payload
 
         try:
@@ -1239,7 +1248,7 @@ class OltCollector:
             for field in fields:
                 value = row.get(field)
                 if value is not None:
-                    if field.endswith("_power_dbm") and not _plausible_power(value):
+                    if field.endswith("_power_dbm") and not _plausible_power(value, field):
                         continue
                     self._optical_cache.setdefault(field, {})[ifindex] = value
             raw_updated = row.get("updated_at")
@@ -1282,7 +1291,10 @@ class OltCollector:
             }
         except (ValueError, TypeError, AttributeError):
             return False
-        if not mac:
+        # A PON-only firmware (AVIES / HSGQ) has no per-ONU MAC entries at all:
+        # the cache then contains ``pons`` but an empty ``mac`` map, and it is
+        # still a valid, useful cache.
+        if not mac and not pons:
             return False
         self._mac_map = mac
         self._mac_vlans = vlans
@@ -1291,8 +1303,11 @@ class OltCollector:
         # map.  Keep it across a restart so the first correlation after a
         # service restart does not fall back to a stale bridge guess.
         self._vendor_mac_map = vendor_mac
-        # skip the first scheduled FDB walk; the cached table is used for it
-        self._mac_polls = 1
+        # Walk the bridge FDB on the first poll after a restart.  The cached
+        # table is only a fallback: a firmware whose FDB semantics changed (or
+        # a PON-level table that used to be mis-read as per-ONU) must be
+        # re-interpreted immediately, not after five poll cycles.
+        self._mac_polls = 0
         return True
 
     def export_fdb_cache(self) -> dict[str, Any]:
@@ -1343,30 +1358,39 @@ class OltCollector:
             log.warning("could not save FDB cache %s: %s", path, exc)
 
     # -- subscriber MAC table (FDB) --------------------------------------
-    def _refresh_mac_table(self, client: SnmpClient, onus: list[dict[str, Any]]) -> str | None:
+    def _refresh_mac_table(
+        self,
+        client: SnmpClient,
+        onus: list[dict[str, Any]],
+        ports: list[dict[str, Any]] | None = None,
+    ) -> str | None:
         """Walk the FDB every N polls; keep the previous result in between."""
         if not self.mac_table.get("enabled", True):
             return None
 
         every = max(1, int(self.mac_table.get("every_n_polls", 5)))
         self._mac_polls += 1
-        if (self._mac_map or self._api_mac_map) and self._mac_polls % every != 1:
+        if (self._mac_map or self._mac_pons or self._api_mac_map) and self._mac_polls % every != 1:
             return None
 
         try:
-            found, found_vlans = self._collect_mac_table(client, onus)
+            found, found_vlans, found_pons = self._collect_mac_table(client, onus, ports)
         except (SnmpError, SnmpProtocolError) as exc:
             return f"MAC table walk failed: {exc}"
 
-        if found:
+        if found or found_pons:
             # Never let the slower bridge/vendor FDB walk downgrade a link from
             # the exact MAC+port snapshot.
             found.update(self._vendor_mac_map)
+            # The walk is authoritative: an entry that is no longer in the
+            # forwarding table (or was previously mis-read as a per-ONU link
+            # when the firmware only reports PONs) must disappear.
             self._mac_map = found
             self._mac_vlans = found_vlans
+            self._mac_pons = found_pons
             self._save_fdb_cache()
             return None
-        if self._mac_map or self._api_mac_map:
+        if self._mac_map or self._mac_pons or self._api_mac_map:
             return None  # keep the last good / API table
 
         # nothing found: seed the ONU MACs so at least the ONU's own MAC is known
@@ -1381,16 +1405,52 @@ class OltCollector:
         )
 
     def _collect_mac_table(
-        self, client: SnmpClient, onus: list[dict[str, Any]] | None = None
-    ) -> tuple[dict[str, int], dict[str, int]]:
-        """Return ``({MAC: ifindex}, {MAC: VLAN})`` from the bridge FDB.
+        self,
+        client: SnmpClient,
+        onus: list[dict[str, Any]] | None = None,
+        ports: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+        """Return ``({MAC: ifindex}, {MAC: VLAN}, {MAC: PON})`` from the FDB.
 
         Standard BRIDGE-MIB on a GPON OLT often only exposes the uplink ports,
         not the ONU behind which a subscriber MAC was learned.  Vendors that
         publish a separate "port" column (``PON3:ONU27``) are handled through
         ``mac_table.vendor_port_oid``.
+
+        Some EPON firmware (AVIES / HSGQ AV-OLT) reports the bridge port as the
+        *PON* ifIndex, so every MAC on ``PON05`` arrives as port ``5``.  Treating
+        that as an ONU ifIndex put dozens of unrelated subscribers on whichever
+        ONU happened to share the number.  Those entries now go to the PON map,
+        which the correlator links at PON level (honest) instead of inventing an
+        ONU.
         """
         sources = [str(s).lower() for s in (self.mac_table.get("sources") or ["dot1d", "dot1q"])]
+        # bridge port -> PON number, only for ports the interface table says
+        # are PON ports (never for uplinks or ONUs).
+        pon_by_ifindex: dict[int, int] = {}
+        # Uplink ifIndexes must never be treated as an ONU.  An FDB entry on the
+        # uplink belongs to another switch, not to a subscriber behind ONU 13.
+        uplink_ifindexes: set[int] = set()
+        for port in ports or []:
+            try:
+                ifindex = int(port.get("ifindex"))
+            except (TypeError, ValueError):
+                continue
+            kind = port.get("kind")
+            if kind == UPLINK:
+                uplink_ifindexes.add(ifindex)
+                continue
+            if kind != PON:
+                continue
+            pon = port.get("pon")
+            if pon is None:
+                pon = vendors.pon_number(port.get("if_name"))
+            try:
+                if pon is not None:
+                    pon_by_ifindex[ifindex] = int(pon)
+            except (TypeError, ValueError):
+                continue
+
         by_pon_onu: dict[tuple[int, int], int] = {}
         for row in onus or []:
             if row.get("pon") is None or row.get("onu_id") is None:
@@ -1409,6 +1469,7 @@ class OltCollector:
 
         mac_map: dict[str, int] = {}
         vlan_map: dict[str, int] = {}
+        pon_map: dict[str, int] = {}
 
         # Read the raw forwarding table first, then resolve every bridge port
         # in one pass.  On a GPON OLT the bridge-port number is *not* the ONU
@@ -1419,10 +1480,10 @@ class OltCollector:
         raw_entries: list[tuple[str, int, int | None]] = []
         if "dot1d" in sources:
             addresses = self._walk_map(client, _DOT1D_FDB_ADDRESS)
-            ports = self._walk_map(client, _DOT1D_FDB_PORT)
+            fdb_ports = self._walk_map(client, _DOT1D_FDB_PORT)
             for index, raw in addresses.items():
                 mac = _mac_of(raw)
-                port = _as_int(ports.get(index))
+                port = _as_int(fdb_ports.get(index))
                 if mac and port is not None:
                     raw_entries.append((mac, port, None))
 
@@ -1458,6 +1519,10 @@ class OltCollector:
 
         learned_ports: dict[str, int] = {}
         for mac, port, _vlan in raw_entries:
+            # A bridge port that is really a PON port carries every ONU on
+            # that PON; never pin all of them to one ONU that shares the number.
+            if port in pon_by_ifindex:
+                continue
             target = onu_macs.get(mac)
             if target is not None:
                 learned_ports.setdefault(str(port), target)
@@ -1476,11 +1541,22 @@ class OltCollector:
             # EPON gear usually numbers an ONU bridge port exactly like its
             # ifIndex.  Restrict the identity fallback to EPON: on GPON it is
             # known to point at the wrong ONU.
-            if self.pon_type != "gpon" and bridge_port in self._ifindexes:
+            if (
+                self.pon_type != "gpon"
+                and bridge_port in self._ifindexes
+                and bridge_port not in pon_by_ifindex
+                and bridge_port not in uplink_ifindexes
+            ):
                 return bridge_port
             return None
 
         for mac, port, vlan in raw_entries:
+            pon = pon_by_ifindex.get(port)
+            if pon is not None:
+                pon_map.setdefault(mac, pon)
+                if vlan:
+                    vlan_map.setdefault(mac, vlan)
+                continue
             ifindex = resolve(mac, port)
             if not ifindex:
                 continue
@@ -1558,7 +1634,7 @@ class OltCollector:
                 if vlan and 0 < vlan < 4095:
                     vlan_map.setdefault(mac, vlan)
 
-        return mac_map, vlan_map
+        return mac_map, vlan_map, pon_map
 
     # -- optical tables --------------------------------------------------
     def _apply_pon_optical(
@@ -1773,7 +1849,7 @@ class OltCollector:
                 continue
             for target, value in cache.items():
                 if target in by_index:
-                    if field_name.endswith("_power_dbm") and not _plausible_power(value):
+                    if field_name.endswith("_power_dbm") and not _plausible_power(value, field_name):
                         continue
                     by_index[target][field_name] = value
                     filled += 1
@@ -1910,7 +1986,7 @@ class OltCollector:
                         continue
                     if field_name == "temperature_c" and value <= -0.5:
                         continue
-                    if field_name.endswith("_power_dbm") and not _plausible_power(value):
+                    if field_name.endswith("_power_dbm") and not _plausible_power(value, field_name):
                         # BDCOM reports INT32_MIN for an SFP with no reading;
                         # multiplied by 0.1 this becomes -214748364.8 dBm and
                         # would raise a permanent critical alert.
@@ -1943,7 +2019,7 @@ class OltCollector:
             # this walk (device busy / table page lost)
             for target, value in old.items():
                 if target not in seen and target in by_index:
-                    if field_name.endswith("_power_dbm") and not _plausible_power(value):
+                    if field_name.endswith("_power_dbm") and not _plausible_power(value, field_name):
                         continue
                     by_index[target][field_name] = value
                     filled += 1
@@ -1966,13 +2042,31 @@ _DBM_IN_TEXT = re.compile(r"(-?\d+(?:\.\d+)?)\s*dBm", re.IGNORECASE)
 _NUMBER_IN_TEXT = re.compile(r"(-?\d+(?:\.\d+)?)")
 
 
-def _plausible_power(value: Any) -> bool:
-    """Reject vendor sentinels such as INT32_MIN / 65535 from power tables."""
+#: Accepted optical window.  A working PON receiver is always negative; the
+#: operator asked for everything from -40 dBm up to 0 dBm to be kept (weak
+#: readings down to -40 and strong readings close to 0 are both real), while
+#: vendor sentinels (INT32_MIN, 65535, ...) must still be rejected.
+RX_POWER_MIN_DBM = -40.0
+RX_POWER_MAX_DBM = 0.0
+#: The ONU transmit side is normally slightly positive (0 .. +5 dBm).
+TX_POWER_MIN_DBM = -40.0
+TX_POWER_MAX_DBM = 10.0
+
+
+def _plausible_power(value: Any, field: str | None = None) -> bool:
+    """Reject vendor sentinels such as INT32_MIN / 65535 from power tables.
+
+    Receive power is accepted in ``[-40, 0] dBm``; transmit power in
+    ``[-40, +10] dBm`` because a healthy laser sits just above 0 dBm.
+    """
     try:
         number = float(value)
     except (TypeError, ValueError):
         return False
-    return -70.0 <= number <= 30.0
+    name = str(field or "")
+    if name.startswith("tx") or name.startswith("sfp_tx"):
+        return TX_POWER_MIN_DBM <= number <= TX_POWER_MAX_DBM
+    return RX_POWER_MIN_DBM <= number <= RX_POWER_MAX_DBM
 
 
 def _optical_number(raw: Any, scale: float) -> float | None:

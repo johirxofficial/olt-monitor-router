@@ -18,12 +18,28 @@
       {% elif subscriber.match_method %}<span class="badge bg-success">linked: {{ subscriber.match_method }}</span>
       {% else %}<span class="badge bg-warning">not linked to an ONU</span>{% endif %}
     </h1>
-    <p class="page-sub">{{ subscriber.service or 'pppoe' }} &middot; {{ subscriber.router_name }}</p>
+    <p class="page-sub">
+      {{ subscriber.service or 'pppoe' }} &middot; {{ subscriber.router_name }}
+      &middot; seen on {{ days_seen }} of the last {{ history_days }} days
+    </p>
   </div>
   <div class="page-actions">
     <a class="btn btn-sm btn-outline-secondary" href="/users?q={{ subscriber.name }}">Find in user list</a>
   </div>
 </div>
+
+{% if not online %}
+<div class="notice is-warn mb-3">
+  <i class="bi bi-clock-history"></i>
+  <span>
+    This subscriber is <strong>offline</strong>. Last seen {{ last_seen_local }}
+    {% if last_seen_days == 0 %}(today)
+    {% elif last_seen_days == 1 %}(yesterday)
+    {% elif last_seen_days is not none %}({{ last_seen_days }} days ago){% endif %}.
+    The details below are the last recorded session.
+  </span>
+</div>
+{% endif %}
 
 <div class="row g-3 mb-3">
   <div class="col-6 col-md-2">
@@ -142,7 +158,7 @@
           <div class="alert alert-info py-2 small">
             <i class="bi bi-info-circle"></i>
             This OLT's forwarding table only reports the <strong>PON</strong>, not the individual
-            ONU (Photon / BDPON / BTPON firmware). The subscriber is therefore linked to
+            ONU (Photon / BDPON / BTPON / AVIES-HSGQ firmware). The subscriber is therefore linked to
             <a href="/pon?olt={{ pon.olt_name | urlencode }}&pon={{ pon.pon }}">{{ pon.olt_name }} &middot; PON {{ pon.pon }}</a>,
             which is the strongest association the device exposes.
           </div>
@@ -171,6 +187,61 @@
           </ul>
           {% endif %}
         {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3 mt-1">
+  <div class="col-12">
+    <div class="card">
+      <div class="card-header">
+        <span>Presence history &mdash; last {{ history_days }} days</span>
+        <span class="mono">{{ days_seen }} day{{ '' if days_seen == 1 else 's' }} seen &middot; last {{ last_seen_local }}</span>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-sm table-hover mb-0 align-middle">
+          <thead class="table-light">
+            <tr>
+              <th>Day</th>
+              <th>First seen</th>
+              <th>Last seen</th>
+              <th>Router</th>
+              <th>OLT</th>
+              <th>ONU / PON</th>
+              <th class="text-end">Avg rx</th>
+            </tr>
+          </thead>
+          <tbody>
+          {% for day in history %}
+            <tr>
+              <td>
+                {{ day.date }}
+                {% if day.days_ago == 0 %}<span class="badge bg-success-subtle text-success-emphasis">today</span>
+                {% elif day.days_ago == 1 %}<span class="badge bg-secondary-subtle text-secondary-emphasis">yesterday</span>
+                {% elif day.days_ago is not none %}<span class="text-secondary small">{{ day.days_ago }}d ago</span>{% endif %}
+              </td>
+              <td class="small">{{ day.first_local[11:16] }}</td>
+              <td class="small">{{ day.last_local[11:16] }}</td>
+              <td class="small text-secondary">{{ day.routers or '-' }}</td>
+              <td class="small text-secondary">{{ day.olts or '-' }}</td>
+              <td class="small">
+                {{ day.onus or '-' }}
+                {% if day.pons %}<span class="text-secondary">&middot; {{ day.pons }}</span>{% endif %}
+              </td>
+              <td class="text-end small">{{ day.rx_avg | dbm if day.rx_avg is not none else '-' }}</td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="7" class="text-secondary">
+                No history samples yet. The poller records one presence sample
+                every couple of hours; samples appear here as soon as this
+                subscriber has been online once.
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
       </div>
     </div>
   </div>

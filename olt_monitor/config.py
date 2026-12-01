@@ -695,12 +695,12 @@ def load_config(path: str | Path | None = None) -> dict:
     database.setdefault("password", "")
     database.setdefault("charset", "utf8mb4")
     # ---- retention -------------------------------------------------------
-    # 1 day = keep exactly the last 24 hours; a dedicated maintenance thread
-    # prunes every few minutes so the history tables (and their indexes) stay
-    # small and the web pages stay fast.
-    database.setdefault("keep_history_days", 1)
+    # 30 days keeps "was this user online 5/8/30 days ago?" answerable.  A
+    # dedicated maintenance thread prunes every few minutes, and the history
+    # sampler runs every 12th poll (~2 h), so the tables stay bounded.
+    database.setdefault("keep_history_days", 30)
     database.setdefault("prune_interval_seconds", 300)
-    database.setdefault("history_every_n_polls", 5)
+    database.setdefault("history_every_n_polls", 12)
     # local scratch directory: encryption key + per-OLT forwarding-table cache.
     # No measurement is stored in this file any more - everything is in MySQL.
     database.setdefault("path", "data/olt_monitor.db")

@@ -20,7 +20,7 @@ import shutil
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -504,7 +504,7 @@ def dashboard_data(db_path: str | Path, cfg: dict) -> dict[str, Any]:
         db_path,
         """
         SELECT COUNT(*) AS online,
-               SUM(CASE WHEN onu_ifindex IS NOT NULL
+               SUM(CASE WHEN onu_ifindex IS NOT NULL OR onu_pon IS NOT NULL
                         THEN 1 ELSE 0 END) AS matched,
                SUM(CASE WHEN rx_power_dbm IS NOT NULL AND rx_power_dbm <= ? THEN 1 ELSE 0 END) AS weak,
                SUM(COALESCE(bytes_in,0) + COALESCE(bytes_out,0))        AS traffic_bytes
@@ -809,6 +809,182 @@ def get_user(db_path: str | Path, router_name: str, name: str) -> dict[str, Any]
         [router_name, name],
     )
     return rows[0] if rows else None
+
+
+def _history_cutoff(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+
+
+def _today(tz_name: str):
+    """Today's date in the UI timezone (never the server's UTC date)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo(tz_name)).date()
+    except Exception:
+        return datetime.now().astimezone().date()
+
+
+def _relative_day(value: str | None, tz_name: str) -> int | None:
+    """Calendar days between *value* (UTC ISO) and today in the UI timezone."""
+    if not value:
+        return None
+    local = to_local(value, tz_name)
+    try:
+        return (_today(tz_name) - datetime.fromisoformat(local).date()).days
+    except (TypeError, ValueError):
+        return None
+
+
+def latest_history_user(
+    db_path: str | Path, router_name: str, name: str
+) -> dict[str, Any] | None:
+    rows = query(
+        db_path,
+        "SELECT * FROM pppoe_user_history WHERE router_name = ? AND name = ?"
+        " ORDER BY ts DESC, id DESC LIMIT 1",
+        [router_name, name],
+    )
+    return rows[0] if rows else None
+
+
+def user_presence_history(
+    db_path: str | Path,
+    router_name: str,
+    name: str,
+    *,
+    tz_name: str = "UTC",
+    days: int = 30,
+) -> list[dict[str, Any]]:
+    """Group the subscriber's history rows into one record per local day.
+
+    The history table stores a row every ``history_every_n_polls`` polls, so
+    this is a *presence* record ("seen on this day"), not an exact login log.
+    Each day still carries the router, OLT, ONU and PON the subscriber was
+    last seen on, which is what the operator needs to answer "where was this
+    user 5 days ago?".
+    """
+    rows = query(
+        db_path,
+        "SELECT ts, router_name, service, onu_olt_name, onu_name, onu_pon,"
+        "       onu_ifindex, match_method, rx_power_dbm"
+        "  FROM pppoe_user_history"
+        " WHERE router_name = ? AND name = ? AND ts >= ?"
+        " ORDER BY ts ASC",
+        [router_name, name, _history_cutoff(days)],
+    )
+    daily: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        local = to_local(row.get("ts"), tz_name)
+        if len(local) < 10:
+            continue
+        day = local[:10]
+        rec = daily.get(day)
+        if rec is None:
+            rec = daily[day] = {
+                "date": day,
+                "first_local": local,
+                "last_local": local,
+                "rows": 0,
+                "routers": set(),
+                "olts": set(),
+                "onus": set(),
+                "pons": set(),
+                "match_methods": set(),
+                "rx": [],
+            }
+        rec["last_local"] = local
+        rec["rows"] += 1
+        if row.get("router_name"):
+            rec["routers"].add(str(row["router_name"]))
+        if row.get("onu_olt_name"):
+            rec["olts"].add(str(row["onu_olt_name"]))
+        if row.get("onu_name"):
+            rec["onus"].add(str(row["onu_name"]))
+        if row.get("onu_pon") is not None:
+            rec["pons"].add(int(row["onu_pon"]))
+        if row.get("match_method"):
+            rec["match_methods"].add(str(row["match_method"]))
+        if row.get("rx_power_dbm") is not None:
+            rec["rx"].append(float(row["rx_power_dbm"]))
+
+    out: list[dict[str, Any]] = []
+    today = _today(tz_name)
+    for day in sorted(daily, reverse=True):
+        rec = daily[day]
+        try:
+            rec["days_ago"] = (today - datetime.fromisoformat(day).date()).days
+        except ValueError:
+            rec["days_ago"] = None
+        rec["routers"] = ", ".join(sorted(rec["routers"]))
+        rec["olts"] = ", ".join(sorted(rec["olts"]))
+        rec["onus"] = ", ".join(sorted(rec["onus"]))
+        rec["pons"] = ", ".join(f"PON {p}" for p in sorted(rec["pons"]))
+        rec["match_methods"] = ", ".join(sorted(rec["match_methods"]))
+        rec["rx_avg"] = (
+            round(sum(rec["rx"]) / len(rec["rx"]), 2) if rec["rx"] else None
+        )
+        rec.pop("rx", None)
+        out.append(rec)
+    return out
+
+
+def presence_summary(
+    db_path: str | Path,
+    keys: list[tuple[str, str]],
+    *,
+    days: int = 30,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return ``{(router, name): {days_seen, last_seen}}`` for a page of rows."""
+    pairs = {(str(router or ""), str(name or "")) for router, name in keys}
+    names = sorted({name for _, name in pairs if name})
+    if not names:
+        return {}
+    placeholders = ", ".join("?" for _ in names)
+    rows = query(
+        db_path,
+        "SELECT router_name, name, COUNT(DISTINCT LEFT(ts, 10)) AS days_seen,"
+        "       MAX(ts) AS last_seen"
+        "  FROM pppoe_user_history"
+        f" WHERE ts >= ? AND name IN ({placeholders})"
+        " GROUP BY router_name, name",
+        [_history_cutoff(days), *names],
+    )
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row.get("router_name") or ""), str(row.get("name") or ""))
+        if key in pairs:
+            found[key] = {
+                "days_seen": int(row.get("days_seen") or 0),
+                "last_seen": row.get("last_seen"),
+            }
+    return found
+
+
+def recent_offline_users(
+    db_path: str | Path,
+    term: str,
+    *,
+    days: int = 30,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """History matches for a search term, newest first (for offline users)."""
+    needle = f"%{str(term or '').strip()}%"
+    if not str(term or "").strip():
+        return []
+    return query(
+        db_path,
+        "SELECT * FROM ("
+        "  SELECT h.*, ROW_NUMBER() OVER ("
+        "           PARTITION BY h.router_name, h.name"
+        "           ORDER BY h.ts DESC, h.id DESC"
+        "         ) AS rn"
+        "    FROM pppoe_user_history h"
+        "   WHERE h.ts >= ? AND h.name LIKE ?"
+        " ) ranked WHERE rn = 1"
+        " ORDER BY ts DESC LIMIT ?",
+        [_history_cutoff(days), needle, int(limit)],
+    )
 
 
 def users_on_onu(db_path: str | Path, olt_name: str, ifindex: int) -> list[dict[str, Any]]:
@@ -1969,6 +2145,49 @@ def create_app(cfg: dict, monitor: Any = None) -> FastAPI:
             db_path, router=router, search=q, matched=matched, optical=optical,
             sort=sort, direction=dir, limit=per_page, offset=(page - 1) * per_page,
         )
+        history_days = max(1, int(dig(cfg, "database.keep_history_days", 30)))
+        router_linked = None
+        if router:
+            linked_row = query(
+                db_path,
+                "SELECT COUNT(*) AS n FROM pppoe_user_current"
+                " WHERE router_name = ? AND (onu_ifindex IS NOT NULL OR onu_pon IS NOT NULL)",
+                [router],
+            )[0]
+            router_linked = int(linked_row.get("n") or 0)
+        presence = presence_summary(
+            db_path,
+            [(row.get("router_name"), row.get("name")) for row in rows],
+            days=history_days,
+        )
+        for row in rows:
+            seen = presence.get((row.get("router_name"), row.get("name"))) or {}
+            row["days_seen"] = seen.get("days_seen")
+            row["last_seen"] = seen.get("last_seen")
+            row["last_seen_days"] = _relative_day(seen.get("last_seen"), tz_name)
+
+        offline_rows: list[dict[str, Any]] = []
+        if q and total == 0:
+            online = query(
+                db_path,
+                "SELECT router_name, name FROM pppoe_user_current WHERE name LIKE ?",
+                [f"%{q}%"],
+            )
+            online_keys = {
+                (str(item.get("router_name") or ""), str(item.get("name") or ""))
+                for item in online
+            }
+            offline_rows = [
+                item for item in recent_offline_users(
+                    db_path, q, days=history_days, limit=50
+                )
+                if (str(item.get("router_name") or ""), str(item.get("name") or ""))
+                not in online_keys
+            ]
+            for item in offline_rows:
+                item["last_seen_days"] = _relative_day(item.get("ts"), tz_name)
+                item["last_seen_local"] = to_local(item.get("ts"), tz_name)
+
         matched_count = sum(
             1 for row in rows
             if row.get("onu_ifindex") is not None or row.get("onu_pon") is not None
@@ -1984,6 +2203,9 @@ def create_app(cfg: dict, monitor: Any = None) -> FastAPI:
             {
                 "active": "users",
                 "rows": rows,
+                "offline_rows": offline_rows,
+                "history_days": history_days,
+                "router_linked": router_linked,
                 "router": router or "",
                 "q": q or "",
                 "matched": matched or "",
@@ -2005,15 +2227,45 @@ def create_app(cfg: dict, monitor: Any = None) -> FastAPI:
 
     @app.get("/user", response_class=HTMLResponse)
     def page_user(request: Request, router: str, name: str) -> HTMLResponse:
+        online = True
         user = get_user(db_path, router, name)
         if user is None:
-            raise HTTPException(status_code=404, detail=f"no user {name!r} on {router}")
+            # The subscriber is offline.  Serve the detail page from the last
+            # history row instead of a 404, so "where was this user 3 days
+            # ago?" is answerable without a live PPPoE session.
+            online = False
+            latest = latest_history_user(db_path, router, name)
+            if latest is None:
+                raise HTTPException(
+                    status_code=404, detail=f"no user {name!r} on {router}"
+                )
+            user = dict(latest)
+            user["online"] = False
+            user["updated_at"] = user.get("ts")
+            for field in (
+                "caller_id", "session_id", "iface", "access_iface",
+                "access_source", "olt_vlan", "uptime_seconds", "uptime_text",
+                "bytes_in", "bytes_out", "service", "address",
+                "tx_power_dbm", "distance_m",
+            ):
+                user.setdefault(field, None)
+        else:
+            user["online"] = True
+
         onu = None
         pon_info = None
         if user.get("onu_olt_name") and user.get("onu_ifindex") is not None:
             onu = get_onu(db_path, str(user["onu_olt_name"]), int(user["onu_ifindex"]))
         if user.get("onu_olt_name") and user.get("onu_pon") is not None:
             pon_info = find_pon(db_path, cfg, str(user["onu_olt_name"]), int(user["onu_pon"]))
+
+        history_days = max(1, int(dig(cfg, "database.keep_history_days", 30)))
+        history = user_presence_history(
+            db_path, router, name, tz_name=tz_name, days=history_days
+        )
+        latest = latest_history_user(db_path, router, name)
+        last_seen = (latest or {}).get("ts") or user.get("updated_at")
+        days_seen = len(history) or (1 if online else 0)
         return render(
             request,
             "user_detail.html",
@@ -2021,6 +2273,13 @@ def create_app(cfg: dict, monitor: Any = None) -> FastAPI:
                 "active": "users",
                 "router": router,
                 "subscriber": user,
+                "online": online,
+                "history": history,
+                "history_days": history_days,
+                "days_seen": days_seen,
+                "last_seen": last_seen,
+                "last_seen_local": to_local(last_seen, tz_name),
+                "last_seen_days": _relative_day(last_seen, tz_name),
                 "onu": onu,
                 "pon": pon_info,
                 "caller_vendor": oui_mod.vendor_for(user.get("caller_id")),

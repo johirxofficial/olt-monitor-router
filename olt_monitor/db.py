@@ -404,6 +404,14 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("pppoe_user_current", "onu_olt_name", "VARCHAR(191) NULL"),
     ("pppoe_user_current", "onu_pon", "INT NULL"),
     ("pppoe_user_current", "match_method", "VARCHAR(32) NULL"),
+    # Presence history: remember where a subscriber was seen, not just that a
+    # row existed.  This is what powers "3 days ago on OLT X / ONU Y / PON Z".
+    ("pppoe_user_history", "service", "VARCHAR(191) NULL"),
+    ("pppoe_user_history", "onu_olt_name", "VARCHAR(191) NULL"),
+    ("pppoe_user_history", "onu_ifindex", "BIGINT NULL"),
+    ("pppoe_user_history", "onu_name", "VARCHAR(191) NULL"),
+    ("pppoe_user_history", "onu_pon", "INT NULL"),
+    ("pppoe_user_history", "match_method", "VARCHAR(32) NULL"),
     ("router_iface_current", "vlan_id", "INT NULL"),
     ("alerts_current", "pppoe_user", "VARCHAR(191) NULL"),
     # web accounts: bumping this column invalidates every issued session cookie
@@ -423,6 +431,7 @@ EXTRA_INDEXES: list[tuple[str, str, str]] = [
     # prune_history deletes with ``WHERE ts < cutoff`` on every table
     ("olt_onu_history", "idx_onu_hist_ts", "ts"),
     ("pppoe_user_history", "idx_user_hist_ts", "ts"),
+    ("pppoe_user_history", "idx_user_hist_name", "name, ts"),
     ("port_history", "idx_port_hist_ts", "ts"),
     ("router_history", "idx_router_hist_ts", "ts"),
     ("olt_health_history", "idx_health_hist_ts", "ts"),

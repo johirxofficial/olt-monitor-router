@@ -279,7 +279,10 @@ def format_ticks(ticks: int | None) -> str:
 def format_bytes(value: int | None) -> str:
     if value is None:
         return "n/a"
-    size = float(value)
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(size) < 1024.0 or unit == "TB":
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
@@ -290,7 +293,10 @@ def format_bytes(value: int | None) -> str:
 def format_bps(value: float | None) -> str:
     if value is None:
         return "n/a"
-    bits = float(value)
+    try:
+        bits = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
     for unit in ("bps", "Kbps", "Mbps", "Gbps"):
         if abs(bits) < 1000.0 or unit == "Gbps":
             return f"{bits:.1f} {unit}"
@@ -301,7 +307,10 @@ def format_bps(value: float | None) -> str:
 def format_uptime(seconds: int | None) -> str:
     if seconds is None:
         return "n/a"
-    seconds = int(seconds)
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return "n/a"
     days, rem = divmod(seconds, 86400)
     hours, rem = divmod(rem, 3600)
     minutes, secs = divmod(rem, 60)
@@ -317,7 +326,11 @@ def format_uptime(seconds: int | None) -> str:
 def format_dbm(value: float | None) -> str:
     if value is None:
         return "n/a"
-    return f"{value:.2f} dBm"
+    try:
+        return f"{float(value):.2f} dBm"
+    except (TypeError, ValueError):
+        # A history-only (offline) row may not carry every optical column.
+        return "n/a"
 
 
 def to_mac(value: Any) -> str | None:

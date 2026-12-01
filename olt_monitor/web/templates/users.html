@@ -58,6 +58,17 @@
 </form>
 
 {% set base = filter_qs %}
+{% if router and router_linked == 0 and total %}
+<div class="notice is-warn mb-3">
+  <i class="bi bi-diagram-3"></i>
+  <span>
+    None of <strong>{{ router }}</strong>'s subscribers are linked to an OLT yet.
+    This router may be served by an OLT that is not configured in this monitor,
+    or that OLT's forwarding table is not readable. Optical columns stay empty
+    until a monitored OLT reports these subscriber MACs.
+  </span>
+</div>
+{% endif %}
 <div class="table-responsive">
   <table class="table table-sm table-hover table-striped align-middle table-nowrap">
     <thead class="table-light">
@@ -74,6 +85,7 @@
         <th class="text-end"><a href="?{{ base }}{% if base %}&{% endif %}sort=distance_m&dir=asc">Dist</a></th>
         <th>ONU</th>
         <th>OLT</th>
+        <th class="text-end" title="Distinct days seen in the last {{ history_days }} days">Seen</th>
         <th>Matched by</th>
         <th class="text-end"><a href="?{{ base }}{% if base %}&{% endif %}sort=bytes_in&dir=desc">In</a></th>
         <th class="text-end"><a href="?{{ base }}{% if base %}&{% endif %}sort=bytes_out&dir=desc">Out</a></th>
@@ -121,6 +133,9 @@
           {{ row.onu_olt_name or '-' }}
           {% if row.onu_pon is not none %}<div>pon{{ row.onu_pon }}</div>{% endif %}
         </td>
+        <td class="text-end small" title="Last seen {{ row.last_seen | local if row.last_seen else 'never recorded' }}">
+          {% if row.days_seen is not none %}{{ row.days_seen }}d{% else %}-{% endif %}
+        </td>
         <td>
           {% if row.match_method == 'pon' %}
             <span class="badge bg-info-subtle text-info-emphasis" title="Matched at PON level: the CLI forwarding table does not name the ONU">pon</span>
@@ -131,12 +146,55 @@
         <td class="text-end">{{ row.bytes_out | bytes }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="15" class="text-secondary">No online users. Check the MikroTik API settings if you expect some.</td></tr>
+      <tr><td colspan="16" class="text-secondary">No online users. Search by username below to find a recently seen subscriber, or check the MikroTik API settings.</td></tr>
     {% endfor %}
     </tbody>
   </table>
 </div>
 
 {% include "_pager.html" %}
+
+{% if offline_rows %}
+<div class="card mt-3">
+  <div class="card-header">
+    <span>Recently seen offline &mdash; last {{ history_days }} days</span>
+    <span class="mono">{{ offline_rows | length }} match{{ '' if offline_rows | length == 1 else 'es' }}</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm table-hover mb-0 align-middle">
+      <thead class="table-light">
+        <tr>
+          <th>User</th><th>Router</th><th>Last seen</th>
+          <th class="text-end">Days ago</th><th>OLT</th><th>ONU / PON</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for row in offline_rows %}
+        <tr>
+          <td>
+            <a href="/user?router={{ row.router_name | urlencode }}&name={{ row.name | urlencode }}"><strong>{{ row.name }}</strong></a>
+            <div class="small text-secondary">{{ row.service or 'pppoe' }}</div>
+          </td>
+          <td class="small text-secondary">{{ row.router_name or '-' }}</td>
+          <td class="small">{{ row.last_seen_local }}</td>
+          <td class="text-end">
+            {% if row.last_seen_days == 0 %}<span class="badge bg-success-subtle text-success-emphasis">today</span>
+            {% elif row.last_seen_days == 1 %}yesterday
+            {% elif row.last_seen_days is not none %}{{ row.last_seen_days }} days
+            {% else %}-{% endif %}
+          </td>
+          <td class="small text-secondary">{{ row.onu_olt_name or '-' }}</td>
+          <td class="small">
+            {% if row.onu_name %}{{ row.onu_name }}{% endif %}
+            {% if row.onu_pon is not none %}<span class="text-secondary">&middot; PON {{ row.onu_pon }}</span>{% endif %}
+            {% if not row.onu_name and row.onu_pon is none %}<span class="text-secondary">-</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 
 {% endblock %}

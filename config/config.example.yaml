@@ -67,7 +67,7 @@ database:
   # local scratch dir: encryption key + forwarding-table cache (not data)
   path: "data/olt_monitor.db"
   keep_history_days: 30        # history rows older than this are pruned
-  history_every_n_polls: 5     # store 1 history row every N polls (1 = every poll)
+  history_every_n_polls: 12    # presence sampling: ~1 row per user per 2 h
 
 polling:
   olt_interval_seconds: 120    # an OLT poll takes ~35-70s (optical + MAC tables)

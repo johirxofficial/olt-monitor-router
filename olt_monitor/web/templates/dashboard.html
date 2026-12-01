@@ -46,7 +46,7 @@
         <div class="stat-label">PPPoE users online</div>
         <div class="stat-value">{{ data.users.online or 0 }}</div>
         <div class="stat-foot">
-          <span>{{ data.users.matched or 0 }} linked to an ONU</span>
+          <span>{{ data.users.matched or 0 }} linked to an ONU / PON</span>
           {% if (data.users.weak or 0) > 0 %}
           <span class="text-danger">{{ data.users.weak }} weak optical</span>
           {% endif %}
@@ -60,7 +60,7 @@
         <div class="stat-label">PON ports up</div>
         <div class="stat-value">{{ data.ports.pons_up or 0 }}<span class="unit">/ {{ data.ports.pons_total or 0 }}</span></div>
         <div class="stat-foot">
-          <span>{{ data.ports.uplinks_up or 0 }}/{{ data.ports.uplinks_total or 0 }} uplinks up</span>
+          <span>{{ data.olts | length }} OLT{{ '' if data.olts | length == 1 else 's' }} reporting</span>
         </div>
       </div>
     </div>
@@ -81,7 +81,7 @@
 </div>
 
 <div class="row g-3 mb-3">
-  <div class="col-xl-6">
+  <div class="col-12">
     <div class="card h-100">
       <div class="card-header">
         <span>Optical power at the ONU</span>
@@ -98,37 +98,6 @@
     </div>
   </div>
 
-  <div class="col-xl-6">
-    <div class="card h-100">
-      <div class="card-header">
-        <span>PON ports</span>
-        <a class="mono" href="/pons">All PONs</a>
-      </div>
-      <div class="table-responsive">
-        <table class="table table-sm table-hover mb-0">
-          <thead><tr>
-            {% if data.olt_names | length > 1 %}<th>OLT</th>{% endif %}
-            <th>PON</th><th class="text-end">ONUs</th><th class="text-end">Up</th>
-            <th class="text-end">Down</th><th class="text-end">Avg rx</th>
-          </tr></thead>
-          <tbody>
-          {% for row in data.pon_summary %}
-            <tr>
-              {% if data.olt_names | length > 1 %}<td class="text-secondary">{{ row.olt_name }}</td>{% endif %}
-              <td><a href="/onus?olt={{ row.olt_name | urlencode }}&pon={{ row.pon }}">PON {{ row.pon }}</a></td>
-              <td class="text-end">{{ row.onus }}</td>
-              <td class="text-end">{{ row.up }}</td>
-              <td class="text-end {{ 'text-danger' if row.down }}">{{ row.down }}</td>
-              <td class="text-end">{{ row.rx_avg | dbm if row.rx_avg is not none else '-' }}</td>
-            </tr>
-          {% else %}
-            <tr><td colspan="{{ 6 if data.olt_names | length > 1 else 5 }}" class="text-secondary">No PON data yet.</td></tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
 </div>
 
 {# ------------------------------------------------------------------ #}
@@ -229,36 +198,7 @@
 </div>
 
 <div class="row g-3">
-  <div class="col-xl-7">
-    <div class="card h-100">
-      <div class="card-header"><span>Uplink ports</span></div>
-      <div class="table-responsive">
-        <table class="table table-sm table-hover mb-0">
-          <thead><tr>
-            {% if data.olt_names | length > 1 %}<th>OLT</th>{% endif %}
-            <th>Port</th><th>State</th><th class="text-end">In</th>
-            <th class="text-end">Out</th><th class="text-end">Errors</th>
-          </tr></thead>
-          <tbody>
-          {% for port in data.uplinks %}
-            <tr>
-              {% if data.olt_names | length > 1 %}<td class="text-secondary">{{ port.olt_name }}</td>{% endif %}
-              <td>{{ port.if_name }}</td>
-              <td><span class="badge state-{{ port.oper_status | state }}">{{ port.oper_status | state }}</span></td>
-              <td class="text-end">{{ port.in_bps | bps }}</td>
-              <td class="text-end">{{ port.out_bps | bps }}</td>
-              <td class="text-end">{{ (port.in_errors or 0) + (port.out_errors or 0) }}</td>
-            </tr>
-          {% else %}
-            <tr><td colspan="{{ 6 if data.olt_names | length > 1 else 5 }}" class="text-secondary">No uplink data.</td></tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <div class="col-xl-5">
+  <div class="col-12">
     <div class="card h-100">
       <div class="card-header">
         <span>Active alerts</span>

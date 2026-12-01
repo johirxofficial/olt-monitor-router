@@ -1475,6 +1475,96 @@ for _ in range(4):
         pass
 check("a failed login is retried only once (no account lock-out)", attempts["n"] == 1)
 
+# --- an expired token is refreshed and the call retried once ---------------
+# A long collection (ONU optics take tens of seconds) can outlive its session.
+# The old behaviour raised away the whole poll; the token must be renewed and
+# the single failed call retried, not the entire collection aborted.
+class _FakeHttp:
+    def __init__(self, payload):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _module_of(request):
+    query = cdata_mod.urllib.parse.urlsplit(request.full_url).query
+    return cdata_mod.urllib.parse.parse_qs(query).get("module", [""])[0]
+
+
+_real_urlopen = cdata_mod.urllib.request.urlopen
+
+retry_api = cdata_mod.CDataApi("127.0.0.1", "admin", "secret")
+retry_api._token = "tok-old"
+retry_requests: list[tuple[str, str | None]] = []
+
+def _expiring_urlopen(request, timeout=None, context=None):
+    module = _module_of(request)
+    token = request.get_header("Token")
+    retry_requests.append((module, token))
+    if module == "sys_login":
+        return _FakeHttp({"code": 0, "data": {"token": "tok-new"}})
+    if token != "tok-new":
+        return _FakeHttp({"code": 2, "description": "Token is not valid (expired)"})
+    return _FakeHttp({"code": 0, "data": {"PageTotal": 0, "list": []}})
+
+try:
+    cdata_mod.urllib.request.urlopen = _expiring_urlopen
+    rows = retry_api.onus()
+finally:
+    cdata_mod.urllib.request.urlopen = _real_urlopen
+
+check("an expired token logs in again and retries the call",
+      rows == []
+      and [module for module, _ in retry_requests]
+      == ["onu_list_get", "sys_login", "onu_list_get"])
+check("the retried call carries the fresh token",
+      retry_requests[-1][1] == "tok-new" and retry_api._token == "tok-new")
+
+# The retry must be bounded: an OLT that keeps rejecting the token still fails
+# the poll instead of looping forever.
+stubborn_api = cdata_mod.CDataApi("127.0.0.1", "admin", "secret")
+stubborn_api._token = "tok-old"
+stubborn_calls = {"n": 0}
+
+def _stubborn_urlopen(request, timeout=None, context=None):
+    module = _module_of(request)
+    if module == "sys_login":
+        return _FakeHttp({"code": 0, "data": {"token": "still-bad"}})
+    stubborn_calls["n"] += 1
+    return _FakeHttp({"code": 2, "description": "Token is not valid (expired)"})
+
+try:
+    cdata_mod.urllib.request.urlopen = _stubborn_urlopen
+    try:
+        stubborn_api.onus()
+        stubborn_raised = False
+    except cdata_mod.CDataError:
+        stubborn_raised = True
+finally:
+    cdata_mod.urllib.request.urlopen = _real_urlopen
+
+check("a token that never becomes valid is retried only once",
+      stubborn_raised and stubborn_calls["n"] == 2)
+
+# --- a broken device_info must not throw away the ONU inventory -----------
+class _NoInfoApi(_FakeApi):
+    def device_info(self):
+        raise cdata_mod.CDataError("sys_dev_info: Token is not valid (expired)")
+
+degraded = cdata_mod.collect(_NoInfoApi(), "C-Data")
+check("a failed device_info still returns every ONU and its optics",
+      degraded.ok and len(degraded.onus) == 4
+      and degraded.onus[0]["rx_power_dbm"] == -10.78)
+check("the failed device_info is reported as a note, not an error",
+      degraded.error is None and "device info failed" in (degraded.note or ""))
+
 print()
 print("== GPON ONU tables (BDCOM GP3600 / VSOL V1600G / C-Data) ==")
 from olt_monitor.telnet import parsers  # noqa: E402
@@ -1739,6 +1829,65 @@ over_capacity = webapp._pon_row(
 )
 check("a PON carrying more ONUs than the nominal split scales its capacity",
       over_capacity["max_onus"] == 128 and over_capacity["util_pct"] == 55)
+
+# ---- multi-day presence history for a subscriber who is offline now -------
+print()
+print("== multi-day presence history ==")
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz  # noqa: E402
+
+_now = _dt.now(_tz.utc).replace(microsecond=0)
+_today = _now - _td(minutes=2)
+_days = {
+    0: (_today, "OLT-A", "EPON01ONU1", 1, "fdb", -21.0),
+    5: (_today - _td(days=5), "OLT-B", "EPON02ONU7", 2, "mac", -19.0),
+    8: (_today - _td(days=8), "OLT-C", "EPON03ONU9", 3, "pon", -23.0),
+    40: (_today - _td(days=40), "OLT-OLD", "EPON09ONU1", 9, "fdb", -30.0),
+}
+for _ago, (_ts, _olt, _onu, _pon, _method, _rx) in _days.items():
+    db_mod.execute(
+        None,
+        "INSERT INTO pppoe_user_history"
+        " (ts, router_name, name, service, onu_olt_name, onu_ifindex, onu_name,"
+        "  onu_pon, match_method, rx_power_dbm)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [_ts.isoformat(), "RTR-A", "history-target", "pppoe", _olt,
+         1000 + _pon, _onu, _pon, _method, _rx],
+    )
+
+_latest = webapp.latest_history_user(None, "RTR-A", "history-target")
+check("the latest history row is the most recent session",
+      _latest is not None and _latest["ts"] == _today.isoformat()
+      and _latest["onu_olt_name"] == "OLT-A")
+
+_history = webapp.user_presence_history(None, "RTR-A", "history-target", days=30)
+check("presence history groups samples into one record per day",
+      [row["days_ago"] for row in _history] == [0, 5, 8])
+check("each day remembers the router, OLT, ONU and PON",
+      _history[0]["olts"] == "OLT-A" and _history[0]["onus"] == "EPON01ONU1"
+      and _history[0]["pons"] == "PON 1" and _history[0]["routers"] == "RTR-A")
+check("a day 5 days ago still shows where the user was",
+      _history[1]["days_ago"] == 5 and _history[1]["olts"] == "OLT-B"
+      and _history[1]["onus"] == "EPON02ONU7" and _history[1]["pons"] == "PON 2")
+check("a day 8 days ago is kept, a 40-day-old sample is outside the window",
+      _history[2]["days_ago"] == 8 and _history[2]["olts"] == "OLT-C"
+      and len(_history) == 3)
+check("the daily average rx power is computed per day",
+      _history[0]["rx_avg"] == -21.0 and _history[2]["rx_avg"] == -23.0)
+
+_summary = webapp.presence_summary(None, [("RTR-A", "history-target")], days=30)
+check("the Seen column counts 3 distinct days",
+      _summary[("RTR-A", "history-target")]["days_seen"] == 3)
+check("the Seen column carries the last-seen timestamp",
+      _summary[("RTR-A", "history-target")]["last_seen"] == _today.isoformat())
+
+check("an offline subscriber is no longer in the current table",
+      webapp.get_user(None, "RTR-A", "history-target") is None)
+_offline = webapp.recent_offline_users(None, "history-target", days=30)
+check("searching finds the offline subscriber in history",
+      len(_offline) == 1 and _offline[0]["name"] == "history-target"
+      and _offline[0]["onu_olt_name"] == "OLT-A")
+check("an empty search term never dumps the whole history",
+      webapp.recent_offline_users(None, "   ") == [])
 
 # ---- config-only backup: export / import keeps setup, clears measurements --
 print()

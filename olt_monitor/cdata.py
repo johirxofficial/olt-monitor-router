@@ -195,6 +195,7 @@ class CDataApi:
         *,
         timeout: float | None = None,
         with_token: bool = True,
+        _retried: bool = False,
     ) -> Any:
         """POST/GET one module and return its ``data`` (raises :class:`CDataError`)."""
         if module not in READ_MODULES:
@@ -245,6 +246,20 @@ class CDataApi:
         code = reply.get("code")
         if code not in (0, None):
             description = str(reply.get("description") or "").strip()
+            if code == 2 and with_token and not _retried:
+                # The session token expired between two calls of a long
+                # collection (ONU optics take tens of seconds).  Log in again
+                # and retry this call once instead of failing the whole poll.
+                self._token = None
+                self.login()
+                return self._call(
+                    module,
+                    params=params,
+                    body=body,
+                    timeout=timeout,
+                    with_token=with_token,
+                    _retried=True,
+                )
             if code == 2 and with_token:
                 # session expired: drop the token so the next call logs in again
                 self._token = None
@@ -585,8 +600,10 @@ def collect(
     try:
         info = api.device_info()
     except CDataError as exc:
-        result.error = f"device info failed: {exc}"
-        return result
+        # A token hiccup on one sub-call must not lose the ONU inventory and
+        # optical readings that the rest of the collection can still provide.
+        info = {}
+        result.note = f"device info failed: {exc}"
 
     uptime_ms = _as_int(info.get("Uptime")) or 0
     result.info = {

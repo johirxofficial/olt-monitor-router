@@ -30,7 +30,40 @@ offline IEEE OUI database), **per-account permission switches**, and a
 
 ---
 
-## What's new in 3.5.9
+## What's new in 3.6.0
+
+**Every live OLT now produces subscribers with real dBm — and history answers
+"where was this user 5 days ago?"**
+
+* **Optical readings are no longer thrown away.** Receive power is accepted
+  from **-40 dBm to 0 dBm** and transmit power from **-40 dBm to +10 dBm**, so
+  weak customers and strong (slightly positive) lasers are both kept. Only
+  vendor sentinels such as `INT32_MIN` / `65535` are rejected.
+* **DTR_DBC is a V-SOL V1600D, not a BDCOM.** It is now collected with the
+  V-SOL EPON profile: 235 ONUs, 231 live rx/tx readings, 234 subscribers
+  linked to their exact ONU.
+* **AVIES / HSGQ links at the PON, honestly.** That firmware's forwarding table
+  only knows the PON, never the individual ONU. Subscribers are now linked to
+  the correct PON (300+ users) instead of being pinned to whichever ONU
+  happened to share the bridge-port number.
+* **Sumon and NF_Chatkhil use the C-Data HTTP API.** Their SNMP agent has no
+  ONU table. Both now report full inventory and optics (Sumon: 342 ONUs, 336
+  readings, 310+ linked; NF_Chatkhil: 243 ONUs, 230 readings, 230 linked).
+* **Multi-day presence history.** History retention is now **30 days** and
+  every sample records the router, OLT, ONU, PON and match method. The Users
+  page gains a **Seen** column; each subscriber page has a **Presence history**
+  card (first/last seen, OLT, ONU/PON, average rx per day); searching for an
+  offline subscriber shows a **Recently seen offline** table and opens their
+  last known session instead of a 404.
+* **A cleaner dashboard.** The PON-port list and Uplink-port list are gone;
+  the optical histogram and alerts use the full width, and the link figure
+  counts ONU *and* PON links.
+* **Robust rendering.** A history-only row without an optical column now shows
+  `n/a` instead of raising a 500.
+* Polling stays at **600 s**. Existing devices, alerts and data are unchanged.
+  The database is upgraded in place; no manual migration is needed.
+
+### From 3.5.9
 
 **One button for a full poll, and the user page is fixed**
 
@@ -1489,6 +1522,17 @@ The config loader, the database schema and the config file all changed together.
   six `users.perm_*` flags (one-time `permissions_v1` migration defaults them for
   every existing account) and `olt_onu_current.vendor`; `init_db()` applies them
   in place on first start;
+* **3.6.0 extends presence history** — `pppoe_user_history` gains `service`,
+  `onu_olt_name`, `onu_ifindex`, `onu_name`, `onu_pon` and `match_method`, plus an
+  index on `(name, ts)`. `init_db()` adds the missing columns and index in place;
+  old rows keep working and new samples record where the subscriber was seen.
+* **3.6.0 makes every live OLT useful** — optical readings are accepted over the
+  full real-world window (-40…0 dBm rx, -40…+10 dBm tx), DTR_DBC is collected as
+  a V-SOL V1600D, AVIES/HSGQ links subscribers at the PON instead of inventing an
+  ONU, and Sumon/NF_Chatkhil use the C-Data API (341 / 242 ONUs). History now
+  spans 30 days with router/OLT/ONU/PON per day, the Users page shows a **Seen**
+  column, offline users open their last session, and the dashboard drops the
+  PON/uplink lists. Polling remains every 600 s; the schema is upgraded in place.
 * **3.5.9 adds a full-poll button and fixes two shell bugs** — dashboard and
   OLT overview can poll every enabled device on demand, with a live
   `Polling N devices…` note; the PPPoE user page no longer crashes from a
